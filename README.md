@@ -1,188 +1,310 @@
-# PolyBot — Polymarket BTC 5-Minute Oracle Lag Scalper
+# PolyBot — Polymarket BTC 5-Minute BTC Oracle Trading Bot
 
-An algorithmic trading bot that exploits the oracle lag between Binance
-real-time BTC prices and Polymarket's 5-minute BTC UP/DOWN binary markets.
+A production-ready algorithmic trading bot for Polymarket BTC 5-minute UP/DOWN markets.
 
-## How It Works
+PolyBot monitors real-time BTC prices, evaluates every 5-minute market using a probability model, executes FAK (Fill-And-Kill) orders through the Polymarket CLOB V2 API, and automatically manages risk, bankroll, reconciliation, and Telegram reporting.
 
-Every 5 minutes, Polymarket opens a binary market: "Will BTC be higher or
-lower at the end of this 5-minute window?" Winning shares pay $1.00, losing
-shares pay $0.00.
+---
 
-This bot watches BTC in real-time via Binance WebSocket. When BTC has moved
-significantly but Polymarket's prices haven't fully caught up, the bot buys
-the correct side at a discount and holds to resolution.
+# Features
 
-### The Strategy
+* BTC 5-minute UP/DOWN trading
+* Binance real-time price feed
+* Brownian Motion probability model
+* Edge-based entry filtering
+* Quarter Kelly position sizing (25%)
+* Full-window scanning (T-240s → T-10s)
+* Fill-And-Kill (FAK) execution
+* Automatic settlement tracking
+* Balance reconciliation
+* Duplicate-order protection
+* Telegram reporting
+* Paper Trading & Live Trading modes
+* Production-ready POLY_PROXY authentication
 
-**Brownian motion probability model** — Estimates the true probability BTC
-finishes higher/lower based on current movement and time remaining.
+---
 
-**Three-layer entry filter:**
-1. Model confidence ≥ 80%
-2. Edge (true_prob − market_price) ≥ 5%
-3. Margin of safety: only buy when price ≤ true_prob × 0.85
+# Trading Strategy
 
-**Quarter-Kelly position sizing** — Conservative sizing at 25% of full Kelly,
-$5–$25 per trade.
+The bot evaluates every BTC 5-minute market independently.
 
-**Hold to resolution** — No stops. The edge comes from being right at the
-end of the 5-minute window, not from timing exits.
+A trade is executed only when all configured conditions are satisfied.
 
-## Quick Start
+Current production strategy:
+
+* Minimum Probability: **60%**
+* Minimum Edge: **3%**
+* Kelly Fraction: **25%**
+* Entry Window: **T-240s → T-10s**
+* Order Type: **FAK (Fill-And-Kill)**
+* Full-window scanning enabled
+* Maximum one trade per market
+* Maximum one open position
+
+The strategy holds positions until market resolution.
+
+There are **no stop losses or take profits**.
+
+---
+
+# Authentication
+
+Production authentication uses the **POLY_PROXY** architecture.
+
+| Component       | Production                       |
+| --------------- | -------------------------------- |
+| Wallet          | Magic Wallet                     |
+| Signature Type  | `1` (POLY_PROXY)                 |
+| Signer          | Magic Wallet EOA                 |
+| Funder          | POLY_PROXY Address               |
+| Maker           | POLY_PROXY                       |
+| API Credentials | Derived from Magic Wallet signer |
+| CLOB Client     | py-clob-client-v2                |
+
+The production bot does **not** use POLY_1271 (`signature_type=3`).
+
+---
+
+# Project Structure
+
+```
+bot.py
+│
+├── strategy.py
+├── market.py
+├── price_feed.py
+├── executor.py
+├── risk.py
+├── tracker.py
+├── telegram_notifier.py
+├── order_bridge.js
+└── logs/
+```
+
+---
+
+# Quick Start
 
 ```bash
+git clone <repository>
+
 cd polymarket_bot
 
-# Install dependencies
 pip install -r requirements.txt
 
-# Copy and configure environment
 cp .env.example .env
-# Edit .env with your Polymarket credentials
+```
 
-# Test connections
+Configure `.env`, then test everything:
+
+```bash
 python bot.py --test-all
+```
 
-# Run paper trading (safe, no real money)
+Paper Trading:
+
+```bash
 python bot.py --mode paper
+```
 
-# Run live trading (requires explicit confirmation)
+Live Trading:
+
+```bash
 python bot.py --mode live
 ```
 
-## CLI Commands
+---
 
-| Command | Description |
-|---------|-------------|
-| `python bot.py --mode paper` | Paper trading (safe, default) |
-| `python bot.py --mode live` | Live trading (requires confirmation) |
-| `python bot.py --test-clob` | Test Polymarket CLOB connection |
-| `python bot.py --test-binance` | Test Binance price feed |
-| `python bot.py --test-all` | Run all diagnostics |
+# CLI
 
-## Architecture
+| Command                        | Description          |
+| ------------------------------ | -------------------- |
+| `python bot.py --mode paper`   | Paper Trading        |
+| `python bot.py --mode live`    | Live Trading         |
+| `python bot.py --test-all`     | Run full diagnostics |
+| `python bot.py --test-clob`    | Test Polymarket CLOB |
+| `python bot.py --test-binance` | Test Binance feed    |
+
+---
+
+# Environment Variables
+
+## Authentication
+
+| Variable           | Description              |
+| ------------------ | ------------------------ |
+| `POLY_PRIVATE_KEY` | Magic Wallet private key |
+| `FUNDER_ADDRESS`   | POLY_PROXY address       |
+| `POLY_API_KEY`     | Derived API key          |
+| `POLY_SECRET`      | Derived API secret       |
+| `POLY_PASSPHRASE`  | Derived API passphrase   |
+| `CHAIN_ID`         | Polygon (`137`)          |
+| `SIGNATURE_TYPE`   | `1`                      |
+
+---
+
+## Trading
+
+| Variable             | Value   |
+| -------------------- | ------- |
+| `MIN_PROB`           | `0.60`  |
+| `MIN_EDGE`           | `0.03`  |
+| `KELLY_FRACTION`     | `0.25`  |
+| `ENTRY_WINDOW_START` | `240`   |
+| `ENTRY_WINDOW_END`   | `10`    |
+| `ORDER_TYPE`         | `FAK`   |
+| `POST_ONLY`          | `false` |
+
+---
+
+## Risk Management
+
+| Variable                | Value        |
+| ----------------------- | ------------ |
+| `MAX_OPEN_POSITION`     | `1`          |
+| `MAX_TRADES_PER_MARKET` | `1`          |
+| `MAX_DAILY_LOSS`        | Configurable |
+| `COOLDOWN_SECONDS`      | `0`          |
+
+---
+
+## Telegram
+
+| Variable             | Description        |
+| -------------------- | ------------------ |
+| `TELEGRAM_BOT_TOKEN` | Telegram Bot Token |
+| `TELEGRAM_CHAT_ID`   | Telegram Chat ID   |
+
+---
+
+# Safety Features
+
+* One trade per market
+* One open position
+* Duplicate-order protection
+* Full reconciliation
+* Balance synchronization
+* Unknown submission handling
+* Automatic settlement tracking
+* Telegram notifications
+* Non-blocking notification queue
+* Runtime authentication validation
+* No secret leakage to logs
+* Production authentication lock
+* Paper Trading mode
+
+---
+
+# Runtime Flow
 
 ```
-bot.py              → Main loop, window lifecycle, CLI entry
-strategy.py         → Brownian motion model + Kelly sizing
-market.py           → Polymarket market discovery (Gamma API)
-price_feed.py       → Binance WebSocket for real-time BTC
-executor.py         → Polymarket CLOB order execution
-risk.py             → Risk management (limits, halts)
-tracker.py          → CSV logging and analytics
-telegram_notifier.py → Telegram alerts
+Binance WebSocket
+        │
+        ▼
+Probability Model
+        │
+        ▼
+Signal Filters
+        │
+        ▼
+Risk Guard
+        │
+        ▼
+Position Sizing
+        │
+        ▼
+Executor
+        │
+        ▼
+order_bridge.js
+        │
+        ▼
+Polymarket CLOB V2
+        │
+        ▼
+Settlement
+        │
+        ▼
+Balance Reconciliation
+        │
+        ▼
+Telegram Report
 ```
 
-## Configuration (.env)
+---
 
-### Required (for live trading)
+# Logging
 
-| Variable | Description |
-|----------|-------------|
-| `POLY_PRIVATE_KEY` | Wallet private key (0x-prefixed) |
-| `FUNDER_ADDRESS` | Polymarket proxy/safe address |
-| `TRADE_MODE` | `paper` (default) or `live` |
+Logs are stored under:
 
-### Strategy
+```
+logs/
+```
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `MIN_EDGE` | `0.05` | Minimum edge (prob − price) |
-| `MIN_PROB` | `0.80` | Minimum model probability |
-| `SAFETY_FACTOR` | `0.85` | Only buy at price ≤ prob × this |
-| `ENTRY_WINDOW_START` | `240` | Evaluate from T−240s |
-| `ENTRY_WINDOW_END` | `10` | Stop evaluating at T−10s |
-| `KELLY_FRACTION` | `0.25` | Quarter-Kelly |
-| `MIN_BET` | `5.0` | Minimum notional |
-| `MAX_BET` | `25.0` | Maximum per trade |
-| `BANKROLL` | `100.0` | Starting bankroll |
+Generated files include:
 
-### Risk Management
+* `signals.csv`
+* `trades.csv`
+* `sessions.csv`
 
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `MAX_TRADE_SIZE` | `25.0` | Maximum USD per trade |
-| `MAX_DAILY_LOSS` | `30.0` | Stop if session loss exceeds |
-| `MAX_OPEN_POSITIONS` | `1` | Maximum concurrent positions |
-| `MAX_CONSECUTIVE_LOSSES` | `5` | Halt after N losses in a row |
-| `DAILY_LOSS_LIMIT` | `30.0` | Hard daily loss stop |
+---
 
-### Notifications
-
-| Variable | Description |
-|----------|-------------|
-| `TELEGRAM_BOT_TOKEN` | From @BotFather |
-| `TELEGRAM_CHAT_ID` | Your Telegram user ID |
-
-## Safety Features
-
-1. **Paper trading by default** — No real money is risked without explicit
-   confirmation.
-
-2. **Live trading confirmation** — Typing `yes` is required before any real
-   orders are placed.
-
-3. **Daily loss limit** — Trading halts if session P&L hits the configured
-   limit (default: −$30).
-
-4. **Consecutive loss halt** — Bot stops after 5 consecutive losing trades
-   (configurable).
-
-5. **CLOB circuit breaker** — Three consecutive API failures halt all
-   trading with Telegram alert. Auto-recovers when API is healthy.
-
-6. **Max trade size cap** — No single trade exceeds `MAX_TRADE_SIZE`.
-
-## Logs
-
-CSV logs are written to `logs/`:
-
-- `signals.csv` — Every signal evaluated (traded or skipped)
-- `trades.csv` — Full trade lifecycle with P&L
-- `sessions.csv` — Session summaries
-
-## VPS Deployment
+# VPS Deployment
 
 ```bash
-# Clone and install
-cd polymarket_bot
-pip install -r requirements.txt
-cp .env.example .env
-# Edit .env with your keys
+git clone <repository>
 
-# Test first
+cd polymarket_bot
+
+pip install -r requirements.txt
+
+cp .env.example .env
+
 python bot.py --test-all
 
-# Paper trade to verify
 python bot.py --mode paper
 
-# Use screen/tmux for persistent sessions
 tmux new -s polybot
-python bot.py --mode live
 
-# Detach: Ctrl+B, D
-# Reattach: tmux attach -t polybot
+python bot.py --mode live
 ```
 
-## Dependencies
+Detach:
 
-- Python 3.9+
-- `py-clob-client` — Polymarket CLOB API
-- `python-dotenv` — Environment configuration
-- `websockets` — Binance WebSocket
-- `httpx` — HTTP client (used by py-clob-client)
-- `requests` — REST API fallback
+```
+Ctrl+B
+D
+```
 
-## Risk Warning
+Reconnect:
 
-**This bot trades real money on volatile 5-minute binary markets.** Each
-trade is an all-or-nothing bet — shares pay $1 or $0. Even with an 80%
-win rate, losing streaks are inevitable over hundreds of trades.
+```bash
+tmux attach -t polybot
+```
 
-Start with paper trading. When going live, only use money you can afford
-to lose entirely.
+---
 
-## License
+# Dependencies
+
+* Python 3.10+
+* py-clob-client-v2
+* websockets
+* requests
+* httpx
+* python-dotenv
+
+---
+
+# Risk Warning
+
+This software trades real money on highly volatile binary prediction markets.
+
+Past performance does not guarantee future results.
+
+Always begin with paper trading or a small bankroll, validate authentication and execution, and only trade funds you can afford to lose.
+
+---
+
+# License
 
 MIT
