@@ -107,26 +107,28 @@ class Executor:
             return False
         self._bridge = bridge_path
 
-        # Keep Python client for balance/price queries (try V1 first, fallback to V2)
+        # Keep Python client for balance/price queries (V2 preferred)
         self.client = None
         try:
-            from py_clob_client.client import ClobClient as ClobClientV1
-            from py_clob_client.constants import POLYGON
-            c = ClobClientV1(
+            from py_clob_client_v2.client import ClobClient as ClobClientV2
+            from py_clob_client_v2.constants import POLYGON
+            c = ClobClientV2(
                 host="https://clob.polymarket.com",
                 key=self.private_key,
                 chain_id=POLYGON,
-                signature_type=2,
+                signature_type=1,
                 funder=self.funder_address,
             )
-            c.set_api_creds(c.create_or_derive_api_creds())
+            # V2 uses derive_api_key() - returns ApiCreds
+            key_creds = c.derive_api_key()
+            c.set_api_creds(key_creds)
             self.client = c
         except Exception as e:
-            print(f"[executor] V1 client failed ({e}), trying V2...")
+            print(f"[executor] V2 client failed ({e}), trying V1 fallback...")
             try:
-                from py_clob_client_v2.client import ClobClient as ClobClientV2
-                from py_clob_client_v2.constants import POLYGON
-                c = ClobClientV2(
+                from py_clob_client.client import ClobClient as ClobClientV1
+                from py_clob_client.constants import POLYGON
+                c = ClobClientV1(
                     host="https://clob.polymarket.com",
                     key=self.private_key,
                     chain_id=POLYGON,
@@ -136,7 +138,7 @@ class Executor:
                 c.set_api_creds(c.create_or_derive_api_creds())
                 self.client = c
             except Exception as e2:
-                print(f"[executor] V2 client also failed ({e2}) — using simulated balance")
+                print(f"[executor] V1 client also failed ({e2}) — using simulated balance")
 
         self._initialized = True
         print(f"[executor] Initialized (LIVE — Node.js V2 bridge)")
@@ -156,16 +158,29 @@ class Executor:
         return {"success": False, "error": err}
 
     def get_balance(self) -> float:
-        """Get USDC balance — uses Python client (V1 works for balance)."""
+        """Get USDC balance — uses V1 Python client first, falls back to Node.js bridge."""
         if self.dry_run or not self._initialized:
             return self._simulated_balance
+        # Try V1 Python client first (fast)
         try:
             from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
             params = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
             bal = self.client.get_balance_allowance(params)
-            return float(bal.get("balance", 0)) / 1e6
+            b = float(bal.get("balance", 0)) / 1e6
+            if b > 0:
+                return b
         except:
-            return self._simulated_balance
+            pass
+        # Fallback to Node.js bridge (slower but accurate)
+        try:
+            result = self._call_bridge({"action": "balance"})
+            b = float(result.get("balance", 0))
+            if b > 0:
+                return b
+        except:
+            pass
+        # Last resort: known zero
+        return 0.0
 
     def get_market_price(self, token_id: str, side: str, amount_usd: float) -> float:
         """Get market price — uses Python client (V1 works for price)."""
@@ -326,17 +341,38 @@ class Executor:
             if price <= 0:
                 validations.append(f"Price ${price:.3f} invalid")
 
-            # Use live best ask for BUY execution price (capped at $0.99)
-            exec_price = min(price, MAX_BUY_PRICE)
+            # Use live best ask for BUY execution price
+            exec_price = MAX_BUY_PRICE
+            import time as _time
+            ob_ts = _time.time()
+            orderbook_data = {}
             try:
                 ob = self._call_bridge({"action": "orderbook", "tokenId": token_id, "side": "SELL"})
                 best_ask = ob.get("bestAsk")
+                best_bid = ob.get("bestBid")
+                orderbook_data = {
+                    "best_bid": float(best_bid["price"]) if best_bid else None,
+                    "best_ask": float(best_ask["price"]) if best_ask else None,
+                    "bid_depth": ob.get("totalBidDepth", 0),
+                    "ask_depth": ob.get("totalAskDepth", 0),
+                    "bid_levels": ob.get("bidLevels", 0),
+                    "ask_levels": ob.get("askLevels", 0),
+                }
                 if best_ask and float(best_ask.get("price", 0)) > 0:
-                    live_ask = float(best_ask["price"])
-                    exec_price = min(live_ask, MAX_BUY_PRICE)
+                    ask_price = float(best_ask["price"])
+                    exec_price = min(ask_price, MAX_BUY_PRICE)
             except Exception as e:
                 print(f"[validate] Orderbook fetch failed: {e}")
+
             rounded_price = round(exec_price, 2)
+            submit_ts = _time.time()
+
+            # Log execution details
+            print(f"  [exec] token={token_id[:20]}...")
+            print(f"  [exec] ob_ts={ob_ts:.3f} submit_ts={submit_ts:.3f} "
+                  f"bid={orderbook_data.get('best_bid','?')} ask={orderbook_data.get('best_ask','?')} "
+                  f"bid_depth=${orderbook_data.get('bid_depth',0):.2f} ask_depth=${orderbook_data.get('ask_depth',0):.2f}")
+            print(f"  [exec] submit_price=${rounded_price:.2f} submit_amount=${spend:.2f} order_type=FAK")
 
             # 3. 40% balance cap sizing
             bal = self.get_balance()
@@ -374,6 +410,10 @@ class Executor:
                 "side": "BUY",
             })
             print(f"[buy] Bridge result: filled={result.get('filledSize', 0):.2f} shares, status={result.get('status', 'UNKNOWN')}, success={result.get('success', False)}")
+            clob_resp = result.get("_clob_response", {})
+            print(f"  [clob] status={clob_resp.get('status','?')} orderID={(clob_resp.get('orderID','') or '')[:20]} "
+                  f"taking={clob_resp.get('takingAmount','?')} making={clob_resp.get('makingAmount','?')} "
+                  f"error={clob_resp.get('error','')[:100]}")
 
             filled_size = float(result.get("filledSize", 0))
             filled_amount = float(result.get("filledAmount", 0))

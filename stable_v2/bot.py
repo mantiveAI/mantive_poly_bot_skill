@@ -145,6 +145,9 @@ class PolyBot:
         self._trade_token_id: str = ""
         self._trade_signal: object = None  # TradeSignal
 
+        # Unknown submission state — bridge result uncertain, may have filled
+        self._unknown_submission: dict = {}  # {side, price, amount, token_id, slug, signal}
+
         # Track hold-period stats
         self._last_position_check: float = 0.0
         self._last_status_print: float = 0.0
@@ -344,7 +347,6 @@ class PolyBot:
 
     def _execute_trade(self, signal, seconds_remaining: float):
         """Execute a trade based on a strategy signal."""
-        self._trade_attempted = True
 
         # Determine which token to buy
         if not self.dry_run and self.executor._initialized:
@@ -382,7 +384,7 @@ class PolyBot:
                 action="blocked_risk",
                 skip_reason=reason,
             )
-            return
+            return  # NOT setting _trade_attempted — can scan for next signal
 
         self.tracker.log(
             "signal",
@@ -398,6 +400,9 @@ class PolyBot:
         else:
             self._balance_before_buy = self.stats.bankroll
 
+        # Lock: prevent duplicate submissions for this window
+        self._trade_attempted = True
+
         # Execute buy
         start_time = time.time()
         result = self.executor.buy(
@@ -406,6 +411,23 @@ class PolyBot:
             price=signal.market_price,
         )
         latency_ms = (time.time() - start_time) * 1000
+
+        # ── Enhanced trade log ──────────────────────────────────
+        secs_into = max(0, 300 - seconds_remaining)
+        btc_trend = "UP" if signal.btc_delta_pct > 0 else "DN"
+        cur_exp = self.risk.state.exposure_per_market.get(token_id, 0.0)
+        try:
+            ob = self.executor._call_bridge({"action": "orderbook", "tokenId": token_id, "side": "SELL"})
+            ob_ask = ob.get("bestAsk", {})
+            ob_depth = ob.get("totalAskDepth", 0.0)
+            ask_str = f"ask=${float(ob_ask.get('price', 0)):.2f} depth=${ob_depth:.2f}" if ob_ask else "ask=null depth=0"
+        except:
+            ask_str = "orderbook_error"
+        fill_str = f"filled={result.shares:.2f}sh@${(result.amount_usd/result.shares):.4f}" if result.success and result.shares > 0 else f"{result.error or 'status=400'}"
+        print(f"  [trade_log] time={secs_into:.0f}s {ask_str} prob={signal.true_prob:.1%} "
+              f"edge={signal.edge:.1%} trend={btc_trend} kelly=${signal.kelly_size:.2f} "
+              f"spend=${result.amount_usd:.2f} exposure=${cur_exp:.2f} "
+              f"{'ALLOWED' if result.success else 'SKIPPED'} {fill_str}")
 
         if result.success:
             # Trade filled — send Telegram alert
@@ -470,6 +492,31 @@ class PolyBot:
             # Trade failed
             self._consecutive_buy_failures += 1
             self.tracker.log("error", f"Buy failed: {result.error}")
+
+            # Detect uncertain submission — bridge may have timed out after order was sent
+            err_lower = (result.error or "").lower()
+            clean_no_fill = err_lower == "no_fill"
+            is_uncertain = not clean_no_fill and any(kw in err_lower for kw in [
+                "timed out", "timeout", "connection", "network",
+                "no output",
+            ])
+            if not result.success and is_uncertain and token_id:
+                self._unknown_submission = {
+                    "side": signal.side,
+                    "price": signal.market_price,
+                    "amount": signal.kelly_size,
+                    "token_id": token_id,
+                    "slug": slug,
+                    "signal": signal,
+                    "actual_cost": 0.0,  # Will be set by balance drift
+                    "sync_window": 0,
+                    "last_sync_bal": 0.0,
+                    "created_at": time.time(),
+                }
+                print(f"  ⚠️  UNKNOWN_SUBMISSION — {signal.side} ${signal.kelly_size:.2f} "
+                      f"at ${signal.market_price:.3f} (may have filled)")
+            else:
+                self._unknown_submission = {}
 
             self.tracker.log_signal(
                 window_ts=self._current_window,
@@ -638,12 +685,98 @@ class PolyBot:
                     if drift > 0.50:
                         print(f"  🔄 Balance sync: ${self.stats.bankroll:.2f} → "
                               f"${live_bal:.2f} (drift ${drift:.2f})")
-                        if live_bal > self.stats.bankroll:
+                        if self._unknown_submission:
+                            # Unknown submission pending — reconcile P&L correctly
+                            attempt = self._unknown_submission.get("amount", 0)
+                            if live_bal > self.stats.bankroll:
+                                # Balance increased — likely settlement payout
+                                # Use actual_cost (recorded from first drift) or fallback to attempt
+                                actual_cost = self._unknown_submission.get("actual_cost", attempt)
+                                realized_pnl = drift - actual_cost
+                                label = "WON" if realized_pnl >= 0 else "LOST"
+                                print(f"  📊 Reconciled unknown fill ({label}) P&L=${realized_pnl:+.2f}")
+                                self.telegram.send(
+                                    f"📊 *Reconciled Position* — {label}\n"
+                                    f"Cost: *${actual_cost:.2f}* | Payout: *${drift:.2f}* | "
+                                    f"P&L: *${realized_pnl:+.2f}* | Balance: *${live_bal:.2f}*"
+                                )
+                                if realized_pnl >= 0:
+                                    self.stats.record_win(realized_pnl)
+                                else:
+                                    self.stats.record_loss(abs(realized_pnl))
+                                self._unknown_submission = {}
+                            else:
+                                # Balance decreased — record actual spent cost from drift
+                                actual_cost = drift
+                                self._unknown_submission["actual_cost"] = actual_cost
+                                self._unknown_submission["last_sync_bal"] = live_bal
+                                self._unknown_submission["sync_window"] = self._current_window
+                                print(f"  📌 Unknown submission pending — cost=${actual_cost:.2f} "
+                                      f"(silent bankroll update)")
+                        elif live_bal > self.stats.bankroll:
                             self.telegram.win_alert(live_bal - self.stats.bankroll, live_bal)
                             self.stats.record_win(live_bal - self.stats.bankroll)
                         else:
                             self.telegram.loss_alert(self.stats.bankroll - live_bal, live_bal)
                             self.stats.record_loss(drift)
+                    elif self._unknown_submission and not self._traded:
+                        # No balance drift — check if submission's market has resolved
+                        sub_slug = self._unknown_submission.get("slug", "")
+                        sub_token = self._unknown_submission.get("token_id", "")
+                        actual_cost = self._unknown_submission.get("actual_cost", 0)
+                        created = self._unknown_submission.get("created_at", 0)
+                        elapsed = time.time() - created if created > 0 else 0
+
+                        # Query exchange data for resolution
+                        resolved = False
+                        winner = None
+                        try:
+                            sm = self.executor._call_bridge({
+                                "action": "simplified_markets",
+                            }) if hasattr(self.executor, '_call_bridge') else {}
+                            all_markets = sm.get("data", []) if isinstance(sm, dict) else []
+                            for m in all_markets:
+                                if not m.get("closed"):
+                                    continue
+                                for t in m.get("tokens", []):
+                                    if t.get("token_id", "") == sub_token:
+                                        resolved = True
+                                        winner = t.get("winner", False)
+                                        break
+                                if resolved:
+                                    break
+                        except:
+                            pass
+
+                        if not resolved and elapsed < 900:
+                            # Market not resolved yet — keep pending
+                            pass
+                        elif resolved:
+                            if actual_cost > 0 and winner is False:
+                                # Market resolved, position lost
+                                realized_pnl = -actual_cost
+                                print(f"  📊 Reconciled unknown fill (LOST) P&L=${realized_pnl:+.2f}")
+                                self.telegram.send(
+                                    f"📊 *Reconciled Position* — LOST\n"
+                                    f"Cost: *${actual_cost:.2f}* | Payout: *$0.00* | "
+                                    f"P&L: *${realized_pnl:+.2f}* | Balance: *${live_bal:.2f}*"
+                                )
+                                self.stats.record_loss(actual_cost)
+                                self._unknown_submission = {}
+                            elif actual_cost > 0 and winner is True:
+                                # Market resolved, position won — balance should increase next
+                                print(f"  📌 Winning position pending — settlement balance pending")
+                            else:
+                                # No position found — no fill
+                                print(f"  📌 Unknown submission expired — no fill (market resolved)")
+                                self._unknown_submission = {}
+                        elif elapsed > 900:
+                            # Fallback: 15 min timeout
+                            if actual_cost > 0:
+                                realized_pnl = -actual_cost
+                                print(f"  📊 Reconciliation expired - assumed loss P&L=${realized_pnl:+.2f}")
+                                self.stats.record_loss(actual_cost)
+                            self._unknown_submission = {}
                     self.stats.bankroll = live_bal
                     self.risk.update_balance(live_bal)
 
@@ -689,6 +822,7 @@ class PolyBot:
         self._cached_down = 0.50
         self._price_last_fetched = 0.0
         self._balance_before_buy = 0.0
+        # Keep _unknown_submission — it persists across windows until resolved
 
         t = time.strftime("%H:%M:%S", time.localtime(window_ts))
         print(f"\n{'─' * 55}")

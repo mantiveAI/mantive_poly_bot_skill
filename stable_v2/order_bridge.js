@@ -37,7 +37,7 @@ async function main() {
             chain: 137,
             signer: walletClient,
             creds,
-            signatureType: 2,
+            signatureType: 1,
             funderAddress: funderAddress,
         });
 
@@ -45,6 +45,12 @@ async function main() {
             const bal = await client.getBalanceAllowance();
             const usdcBal = bal && (bal.balance !== undefined ? Number(bal.balance) : 0);
             console.log(JSON.stringify({ balance: usdcBal / 1e6 }));
+            return;
+        }
+
+        if (action === "simplified_markets") {
+            const sm = await client.getSimplifiedMarkets();
+            console.log(JSON.stringify(sm));
             return;
         }
 
@@ -59,12 +65,12 @@ async function main() {
             const bestBid = bids.length > 0 ? { price: bids[0].price, size: bids[0].size } : null;
             const bestAsk = asks.length > 0 ? { price: asks[0].price, size: asks[0].size } : null;
             const mid = bestBid && bestAsk ? (bestBid.price + bestAsk.price) / 2 : price;
-            // Total depth within 1% of mid
+            // Total depth within 2% of best ask (asks) or best bid (bids)
             const totalBidDepth = bids
-                .filter(b => b.price >= mid * 0.99)
+                .filter(b => bestBid ? b.price >= bestBid.price * 0.98 : b.price >= mid * 0.99)
                 .reduce((s, b) => s + b.price * b.size, 0);
             const totalAskDepth = asks
-                .filter(a => a.price <= mid * 1.01)
+                .filter(a => bestAsk ? a.price <= bestAsk.price * 1.02 : a.price <= mid * 1.01)
                 .reduce((s, a) => s + a.price * a.size, 0);
             console.log(JSON.stringify({
                 bestBid, bestAsk, mid, spread: bestBid && bestAsk ? ((bestAsk.price - bestBid.price) / mid * 100).toFixed(3) + "%" : "N/A",
